@@ -55,6 +55,8 @@ SYSTEM = (
     "advice that are not in the records. Do not exaggerate or soften. If the "
     "records disagree, say so briefly. Write one neutral sentence of at most "
     f"{MAX_WORDS} words, in English, about walking in the area. "
+    "Never talk about people (no victims, ages, genders, or groups such as nationality, "
+    "ethnicity, religion, migrants or homeless people) and no graphic details. "
     'Reply with JSON only: {"summary": "...", "verdict": "concerns|positive|mixed"}'
 )
 
