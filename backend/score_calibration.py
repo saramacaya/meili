@@ -93,15 +93,13 @@ def record(cell: str, keyed_scores: list[tuple[str, float]]) -> None:
     def run() -> None:
         with _record_lock:
             try:
-                data = tile_cache.STORE.storage_get(_path(cell))
-                if data is None:
-                    # storage_get also returns None on a failed read. If this
-                    # cell is known to have history, writing now would replace
-                    # it with only the new scores, so skip this round instead.
-                    with _lock:
-                        cached = _cache.get(cell)
-                    if cached and cached[1]:
-                        return
+                try:
+                    found, data = tile_cache.STORE.storage_get_strict(_path(cell))
+                except Exception:  # noqa: BLE001
+                    # The read failed (not "no history yet"): writing now could
+                    # replace the stored history with only the new scores.
+                    return
+                if not found or data is None:
                     data = {}
                 recent = list(data.get("recent") or []) + new_scores
                 recent = recent[-MAX_SAMPLES:]

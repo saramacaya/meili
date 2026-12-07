@@ -73,6 +73,22 @@ def get_bytes(path: str) -> Optional[bytes]:
         return None
 
 
+def get_bytes_strict(path: str) -> Optional[bytes]:
+    """Like get_bytes, but only a missing object gives None; any other failure
+    (network, permissions) raises, so callers never mistake an outage for
+    "no data yet" and overwrite it. Raises RuntimeError if R2 isn't configured."""
+    c = client()
+    if c is None:
+        raise RuntimeError("R2 is not configured")
+    try:
+        return c.get_object(Bucket=bucket(), Key=path)["Body"].read()
+    except Exception as error:  # noqa: BLE001
+        code = str(getattr(error, "response", {}).get("Error", {}).get("Code", ""))
+        if code in ("NoSuchKey", "404", "NotFound"):
+            return None
+        raise
+
+
 def put_bytes(path: str, body: bytes, content_type: str = "application/gzip") -> bool:
     c = client()
     if c is None:

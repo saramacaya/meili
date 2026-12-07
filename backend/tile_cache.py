@@ -236,6 +236,26 @@ class _TileStore:
                     return None
         return self._supabase_get(path)
 
+    def storage_get_strict(self, path: str) -> tuple[bool, Optional[dict]]:
+        """(found, data). Unlike storage_get, a failed read RAISES instead of
+        looking like "not found", so read-modify-write callers (score history)
+        never wipe stored data during an outage. Tile reads keep storage_get."""
+        if self._r2() is not None:
+            raw = r2_storage.get_bytes_strict(path)
+            if raw is not None:
+                return True, json.loads(gzip.decompress(raw))
+        client = self._client()
+        if client is None:
+            return False, None
+        try:
+            raw = client.storage.from_(STORAGE_BUCKET).download(path)
+        except Exception as error:  # noqa: BLE001
+            text = str(error).lower()
+            if "not_found" in text or "not found" in text or "404" in text:
+                return False, None
+            raise
+        return True, json.loads(gzip.decompress(raw))
+
     def storage_put(self, path: str, tile: dict) -> None:
         body = gzip.compress(json.dumps(tile, separators=(",", ":")).encode())
         if self._r2() is not None:

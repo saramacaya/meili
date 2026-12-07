@@ -26,6 +26,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from finding_text import public_summary
 from local_time import to_local
 from sun_position import daylight_factor
 
@@ -772,7 +773,9 @@ def analyse_social_context(
                 "place": record.get("street_or_place"),
                 "sentiment": sentiment,
                 "evidence_tier": record.get("evidence_tier"),
-                "summary": record.get("opinion_summary"),
+                # Never people or graphic details in what the app shows.
+                "summary": public_summary(record.get("opinion_summary"), sentiment,
+                                          record.get("evidence_tier"), record.get("time_context")),
                 "source_platform": record.get("source_platform"),
                 "source_url": record.get("source_url"),
                 "post_date": record.get("post_date"),
@@ -912,7 +915,8 @@ def analyse_social_context(
             "score_effect_points": round(sum(section_effect) / SECTION_COUNT, 2),
             "affected_sections": affected_sections,
             "section_effect_points": section_effect,
-            "summary": ai.get("summary") or records[0]["summary"],
+            "summary": public_summary(ai.get("summary"), records[0].get("sentiment"),
+                                      records[0].get("evidence_tier")) or records[0]["summary"],
             "summary_source": "ai_from_records" if ai.get("summary") else "top_record",
             "auto_gathered": all(r.get("origin") == "auto" for r in records),
             "sources": [

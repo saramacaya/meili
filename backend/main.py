@@ -46,11 +46,13 @@ from collections import OrderedDict
 import tile_cache
 import local_context_gatherer
 import score_calibration
+import score_diagnostics
 import area_baseline
 from street_scoring import _classification as _score_class, _colour as _score_colour
 from fast_geo import RouteIndex
 
 import area_search
+from search_defaults import search_circle
 import avoid_areas
 import coverage_requests
 from social_context_analysis import (
@@ -84,6 +86,7 @@ app = FastAPI(
 
 from fastapi.middleware.cors import CORSMiddleware
 from meili_auth import SupabaseAuthMiddleware
+from place_ideas import router as place_ideas_router
 
 # Added before CORS so CORS wraps it: a 401 then still carries CORS headers
 # and the app can read it (and refresh the session) instead of a network error.
@@ -98,6 +101,7 @@ app.add_middleware(
 )
 
 app.include_router(open_establishments_router)
+app.include_router(place_ideas_router)  # "ideas near you" on home
 
 class RouteRequest(BaseModel):
     origin: str
@@ -2074,7 +2078,10 @@ def compare_lighting_routes(
 @app.get("/health")
 def health_check():
     return {
-        "status": "Meili backend is running"
+        "status": "Meili backend is running",
+        # Which upload is live (first 7 characters of the GitHub commit).
+        "commit": score_diagnostics.commit(),
+        "scoring_version": score_diagnostics.SCORING_VERSION,
     }
 
 @app.get("/system/keepalive")
@@ -2933,31 +2940,23 @@ async def autocomplete_places(request: PlaceAutocompleteRequest):
     if language:
         base_payload["languageCode"] = language
 
-    has_bias_point = request.latitude is not None and request.longitude is not None
-    nearby_circle = (
-        {"circle": {"center": {"latitude": request.latitude, "longitude": request.longitude},
-                    "radius": 50000.0}}
-        if has_bias_point else None
-    )
+    # Around the user's point when the app sends one; otherwise around
+    # Valencia, so the first suggestions are Valencia places
+    # (search_defaults.py). Distances only for the user's own point.
+    nearby_circle, has_bias_point = search_circle(request.latitude, request.longitude)
 
     async def nearby_matches() -> list:
-        if not has_bias_point:
-            return []
         payload = dict(base_payload, locationRestriction=nearby_circle)
         return _parse_place_suggestions(await _google_autocomplete_request(payload))
 
     async def anywhere_matches() -> list:
-        payload = dict(base_payload)
-        if has_bias_point:
-            payload["locationBias"] = nearby_circle
+        payload = dict(base_payload, locationBias=nearby_circle)
         return _parse_place_suggestions(await _google_autocomplete_request(payload))
 
     async def forgiving_matches() -> list:
-        payload = {"textQuery": search_text, "pageSize": 5}
+        payload = {"textQuery": search_text, "pageSize": 5, "locationBias": nearby_circle}
         if language:
             payload["languageCode"] = language
-        if has_bias_point:
-            payload["locationBias"] = nearby_circle
         return _parse_text_search_places(await _google_text_search_request(payload))
 
     try:
@@ -3697,9 +3696,19 @@ def diagnose_tiles():
 
 
 @app.get("/diagnose")
-def diagnose_everything():
+def diagnose_everything(scores: int = 0, key: str = ""):
     """Open in a browser: one page that checks every outside service Meili
-    depends on (map data, place names, news, AI model, database)."""
+    depends on (map data, place names, news, AI model, database).
+
+    /diagnose?scores=1&key=<DIAGNOSE_TOKEN> instead shows the numbers behind
+    recent route scores (private: needs the key set in Render)."""
+    if scores:
+        status = score_diagnostics.check_key(key)
+        if status == 503:
+            raise HTTPException(status_code=503, detail="Set DIAGNOSE_TOKEN in Render to use this page.")
+        if status is not None:
+            raise HTTPException(status_code=403, detail="Wrong key.")
+        return score_diagnostics.report()
     return {
         "map_data": tile_cache.diagnose(),
         "local_context": local_context_gatherer.diagnose(),
@@ -3982,6 +3991,7 @@ def compare_routes(request: RouteComparisonRequest):
     area_center = neighbourhood["area_center"] if neighbourhood else None
     expected_activity = neighbourhood["expected_activity"] if neighbourhood else None
     raw_scores_to_record: list[tuple[str, float]] = []
+    route_debugs: list[dict] = []   # diagnostics only (score_diagnostics)
     local_context_job = local_context_gatherer.ensure_context(route_geometries)
 
     shared_source_errors: dict[str, str] = {}
@@ -4218,6 +4228,22 @@ def compare_routes(request: RouteComparisonRequest):
                 if neighbourhood else None
             )
 
+            # Diagnostics only: never changes the analysis and can never fail
+            # the route (see score_diagnostics).
+            score_debug = None
+            try:
+                score_debug = score_diagnostics.route_debug(
+                    valuation=valuation, lighting_analysis=lighting_analysis,
+                    active_places_analysis=active_places_analysis,
+                    history_raw=history_raw_score, raw_route_score=raw_route_score,
+                    shown_route=shown_route, factor=factor,
+                    has_local_reports=has_local_reports,
+                    calibration_samples=calibration_samples, area_center=area_center,
+                    departure=request.departure_datetime, middle_point=middle_point,
+                )
+            except Exception:  # noqa: BLE001
+                score_debug = None
+
             label_inputs.append({
                 "route_id": route.route_id,
                 "route_value_score": valuation["route_value_score"],
@@ -4251,6 +4277,9 @@ def compare_routes(request: RouteComparisonRequest):
                     "osm_individual_lamps": osm_lamp_debug
                 }
             })
+            if score_debug is not None:
+                route_results[-1]["score_debug"] = score_debug["debug"]
+                route_debugs.append(score_debug)
             # Remember finished, complete analyses only.
             blocking_errors = {"osm_lit", "osm_individual_lamps", "active_places", "official_valencia_lamps"}
             if (not (blocking_errors & set(source_errors))
@@ -4270,6 +4299,14 @@ def compare_routes(request: RouteComparisonRequest):
             continue
     label_assignment = assign_route_labels(label_inputs)
     score_calibration.record(calibration_cell, raw_scores_to_record)
+    try:
+        score_diagnostics.after_request(
+            cell=calibration_cell, route_geometries=route_geometries,
+            departure=request.departure_datetime, route_debugs=route_debugs,
+            neighbourhood=neighbourhood,
+        )
+    except Exception:  # noqa: BLE001  (diagnostics must never fail a request)
+        pass
 
     for route_result in route_results:
         route_result["labels"] = label_assignment["labels_by_route_id"].get(
