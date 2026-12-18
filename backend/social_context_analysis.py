@@ -561,7 +561,8 @@ SECTION_COUNT = 10
 # praise. With strong evidence, local reports carry LOCAL_MAX_WEIGHT of the
 # section. Praise counts half.
 LOCAL_MAX_WEIGHT = 0.35
-POSITIVE_FACTOR = 0.5
+# Scoring version 2 (plan B.9): praise and concerns weigh the same.
+POSITIVE_FACTOR = 1.0 if os.getenv("MEILI_SCORING_VERSION", "1").strip() == "2" else 0.5
 EVIDENCE_FOR_FULL_WEIGHT = 0.5   # combined evidence at which the full weight applies
 POOR_TARGET = 25.0               # where local concerns point
 GOOD_TARGET = 95.0               # where local praise points

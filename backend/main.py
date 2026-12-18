@@ -47,6 +47,8 @@ import tile_cache
 import local_context_gatherer
 import score_calibration
 import score_diagnostics
+import scoring_v2
+from local_time import to_local
 import area_baseline
 from street_scoring import _classification as _score_class, _colour as _score_colour
 from fast_geo import RouteIndex
@@ -3899,6 +3901,136 @@ def _area_baseline(request: "RouteComparisonRequest", data_padding_meters: float
     return baseline
 
 
+AREA_BASELINE_V2_CACHE: "OrderedDict[str, tuple[float, Optional[dict]]]" = OrderedDict()
+AREA_BASELINE_V2_TIME_BUDGET_SECONDS = 3.0
+
+
+def _area_baseline_v2(request: "RouteComparisonRequest", data_padding_meters: float,
+                      tier: str) -> Optional[dict]:
+    """Scoring version 2 (plan B.1a): what a typical walk on the streets around
+    the route scores in DAYLIGHT (Sara, 20 Nov: nights score lower).
+
+    Probe walks beside the first route are scored with places' opening hours
+    at local noon and full daylight. Probes with no data at all (sea, empty
+    coast) are dropped; all remaining probes must finish within the time
+    budget, otherwise nothing is used or cached (no partial baselines).
+    """
+    first = request.routes[0]
+    middle = first.geometry[len(first.geometry) // 2]
+    try:
+        local = to_local(request.departure_datetime, middle[0], middle[1])
+        noon = local.replace(hour=12, minute=0, second=0, microsecond=0)
+    except Exception:  # noqa: BLE001
+        return None
+    key = (f"{tile_cache._block_key(tile_cache.tile_for_point(middle[0], middle[1]))}:"
+           f"{noon.date().isoformat()}:{tier}")
+    cached = AREA_BASELINE_V2_CACHE.get(key)
+    if cached and time.time() - cached[0] < AREA_BASELINE_TTL_SECONDS:
+        return copy.deepcopy(cached[1])
+
+    started = time.time()
+    try:
+        probes = [area_baseline.offset_geometry(first.geometry, offset)
+                  for offset in area_baseline.PROBE_OFFSETS_METERS]
+        stored = tile_cache.load_stored_area(probes, data_padding_meters)
+        if (stored["coverage"] < area_baseline.MIN_TILE_COVERAGE
+                or stored["valencia_coverage"] < area_baseline.MIN_TILE_COVERAGE):
+            AREA_BASELINE_V2_CACHE[key] = (time.time(), None)
+            return None
+        duration_seconds = max(60, int(first.estimated_time_minutes * 60))
+        analysed = []
+        for probe in probes:
+            if time.time() - started > AREA_BASELINE_V2_TIME_BUDGET_SECONDS:
+                return None          # timed out: no partial result, not cached
+            samples = densify_route(probe, interval_meters=request.sample_interval_meters)
+            data = tile_cache.route_slice(stored, probe, data_padding_meters)
+            lamps_near = tile_cache.corridor_filter(
+                data["official_lamps"], samples, request.official_lamp_radius_meters * 2 + 10)
+            lit_ways, _ = filter_shared_osm_lit_ways_for_route(
+                route_coordinates=probe, shared_lit_way_elements=data["lit_ways"],
+                match_radius_meters=request.osm_lit_match_radius_meters)
+            street_lamps, _ = filter_shared_osm_street_lamps_for_route(
+                route_coordinates=probe, shared_street_lamp_elements=data["street_lamps"],
+                coverage_radius_meters=request.osm_lamp_radius_meters)
+            try:
+                nasa = analyse_nasa_route_samples(route_samples=samples, requested_month=request.month)
+            except Exception:  # noqa: BLE001
+                nasa = None
+            lighting = combine_lighting_sources(
+                route_samples=samples,
+                official_streetlights=lamps_near or data["official_lamps"],
+                osm_lit_ways=lit_ways, osm_street_lamps=street_lamps, nasa_analysis=nasa,
+                official_coverage_radius_meters=request.official_lamp_radius_meters,
+                osm_lit_match_radius_meters=request.osm_lit_match_radius_meters,
+                osm_lamp_coverage_radius_meters=request.osm_lamp_radius_meters,
+            )
+            raw_places, _ = filter_shared_places_for_route(
+                route_coordinates=probe, shared_elements=data["places"],
+                search_radius_meters=request.activity_search_radius_meters)
+            if not raw_places and not (lit_ways or street_lamps or lamps_near):
+                continue             # no data at all here (sea, empty coast): dropped
+            scored = score_places_for_route(
+                places=raw_places, route_geometry=probe, evaluation_datetime=noon,
+                route_duration_seconds=duration_seconds,
+                search_radius_meters=request.activity_search_radius_meters)
+            activity = build_active_places_response(places=scored, evaluation_datetime=noon)
+            analysed.append((lighting, activity))
+
+        baseline: Optional[dict] = None
+        if len(analysed) >= area_baseline.MIN_PROBES:
+            expected = statistics.median(float(a["route_activity_score"]) for _, a in analysed)
+            probe_raw = [
+                scoring_v2.raw_sections(
+                    lighting_analysis=lighting, active_places_analysis=activity,
+                    social_context_analysis=None, departure=noon,
+                    duration_seconds=duration_seconds, route_geometry=first.geometry,
+                    tier=tier, expected_activity=expected, force_daylight=1.0,
+                )["raw"]
+                for lighting, activity in analysed
+            ]
+            baseline = {
+                "expected_activity_day": round(expected, 1),
+                "area_center_v2": round(statistics.median(probe_raw), 1),
+                "probe_count": len(probe_raw),
+                "tier": tier,
+                "tile_coverage": round(stored["coverage"], 2),
+                "seconds": round(time.time() - started, 2),
+            }
+    except Exception as error:  # noqa: BLE001  (never break scoring)
+        print(f"area baseline v2 skipped: {type(error).__name__}: {error}")
+        return None
+
+    AREA_BASELINE_V2_CACHE[key] = (time.time(), copy.deepcopy(baseline))
+    while len(AREA_BASELINE_V2_CACHE) > 200:
+        AREA_BASELINE_V2_CACHE.popitem(last=False)
+    return baseline
+
+
+def _lighting_tier_for_request(request: "RouteComparisonRequest", area: dict,
+                               data_padding_meters: float) -> str:
+    """Score version 2: which lighting data this area has (official / OSM tags / none)."""
+    try:
+        first_slice = tile_cache.route_slice(area, request.routes[0].geometry, data_padding_meters)
+        osm_items = len(first_slice.get("lit_ways") or []) + len(first_slice.get("street_lamps") or [])
+    except Exception:  # noqa: BLE001
+        osm_items = 0
+    return scoring_v2.lighting_tier(bool(area.get("valencia_covered")), osm_items)
+
+
+def _night_facts_safe(lighting_analysis: dict, active_places_analysis: dict, valuation: dict) -> Optional[dict]:
+    try:
+        daylight = [s.get("daylight") for s in valuation.get("sections") or [] if s.get("daylight") is not None]
+        period = scoring_v2.period_of(sum(daylight) / len(daylight)) if daylight else None
+        return scoring_v2.night_facts(lighting_analysis, active_places_analysis, period)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _label_function():
+    """Version 2 labels (best rated only with a clear lead) or the original ones."""
+    return scoring_v2.assign_route_labels if score_diagnostics.SCORING_VERSION == 2 else assign_route_labels
+
+
 @app.post("/safety/routes/compare")
 def compare_routes(request: RouteComparisonRequest):
     # A single route (Google often returns only one for long walks) is scored
@@ -3984,12 +4116,25 @@ def compare_routes(request: RouteComparisonRequest):
     # What a typical walk on the streets around here scores (None if unknown).
     # Only used while this city cell has too little walk history of its own
     # (fewer than 10 walks); with more, scoring is exactly as before.
-    neighbourhood = (
-        _area_baseline(request, data_padding_meters)
-        if len(calibration_samples) < 10 else None
-    )
-    area_center = neighbourhood["area_center"] if neighbourhood else None
-    expected_activity = neighbourhood["expected_activity"] if neighbourhood else None
+    scoring_v2_on = score_diagnostics.SCORING_VERSION == 2
+    # Lighting data tier (official / OSM / none): used by version 2, and by the
+    # version-2 history numbers recorded while version 1 is live.
+    lighting_tier = _lighting_tier_for_request(request, area, data_padding_meters)
+    v2_centre = None
+    if scoring_v2_on:
+        # Version 2 (plan B.1): one centre per request = a typical DAYTIME walk here.
+        neighbourhood = _area_baseline_v2(request, data_padding_meters, lighting_tier)
+        v2_centre = scoring_v2.centre_for_request(
+            tier=lighting_tier, neighbourhood=neighbourhood,
+            history_centre=(None if neighbourhood
+                            else scoring_v2.load_history_centre(calibration_cell, lighting_tier)))
+    else:
+        neighbourhood = (
+            _area_baseline(request, data_padding_meters)
+            if len(calibration_samples) < 10 else None
+        )
+    area_center = (neighbourhood or {}).get("area_center")
+    expected_activity = (neighbourhood or {}).get("expected_activity")
     raw_scores_to_record: list[tuple[str, float]] = []
     route_debugs: list[dict] = []   # diagnostics only (score_diagnostics)
     local_context_job = local_context_gatherer.ensure_context(route_geometries)
@@ -4195,38 +4340,91 @@ def compare_routes(request: RouteComparisonRequest):
                 )
 
             data_confidence = _route_data_confidence(lighting_analysis, active_places_analysis)
+            v2_result = None
+            label_details = None
+            if scoring_v2_on:
+                # Version 2 (plan Release B): 50 = typical daytime walk here.
+                v2_result = scoring_v2.score_route(
+                    lighting_analysis=lighting_analysis,
+                    active_places_analysis=active_places_analysis,
+                    social_context_analysis=social_context_analysis,
+                    departure=request.departure_datetime,
+                    duration_seconds=route_duration_seconds,
+                    route_geometry=route.geometry, centre=v2_centre)
+                factor = v2_result["confidence"]["factor"]
+                raw_route_score = v2_result["raw"]
+                history_raw_score = v2_result["raw_history"]
+                raw_scores_to_record.append((route_key, valuation["route_value_score"]))
+                for section, v2_section in zip(valuation["sections"], v2_result["sections"]):
+                    section["raw_street_value_score"] = round(v2_section["raw"], 1)
+                    shown = v2_section["shown"]
+                    section["street_value_score"] = shown
+                    section["classification"] = _score_class(shown)
+                    section["map_colour"] = _score_colour(shown)
+                has_local_reports = v2_result["has_score_changing_reports"]
+                shown_route = v2_result["route_shown"]
+                valuation["raw_route_value_score"] = raw_route_score
+                valuation["route_value_score"] = shown_route
+                valuation["route_classification"] = _score_class(shown_route)
+                valuation["weakest_section_score"] = min(x["street_value_score"] for x in valuation["sections"])
+                valuation["score_scale"] = {
+                    "type": "typical_daytime_walk",
+                    "scoring_version": 2,
+                    "centre_source": v2_centre["source"],
+                    "explanation": (
+                        "50 = a typical walk here in daylight. After dark the same walk scores "
+                        "lower when it is darker and quieter. An estimate, not a guarantee."
+                    ),
+                }
+                valuation["neighbourhood"] = (
+                    {**neighbourhood,
+                     "comparison": area_baseline.compare_to_area(raw_route_score, v2_centre["centre"]),
+                     "explanation": "Compared with daytime walks on the streets around this route."}
+                    if neighbourhood else None
+                )
+                valuation["rough_guide"] = v2_result["rough_guide"]
+                valuation["score_period"] = v2_result["period"]
+                data_confidence["confidence_v2"] = v2_result["confidence"]
+                label_details = {
+                    "score_before_confidence": v2_result["score_before_confidence"],
+                    "rough_guide": v2_result["rough_guide"],
+                    "period": v2_result["period"],
+                    "weakest_section_score": valuation["weakest_section_score"],
+                    "unlit_share": round(v2_result["unlit_share"], 3),
+                }
+            else:
 
-            # Spread scores over 0-100: rank among walks in this city, with
-            # little-data routes kept near the middle (see score_calibration).
-            factor = score_calibration.confidence_factor(data_confidence)
-            raw_route_score = valuation["route_value_score"]
-            raw_scores_to_record.append((route_key, history_raw_score))
-            for section in valuation["sections"]:
-                section["raw_street_value_score"] = section["street_value_score"]
-                shown = score_calibration.calibrate_section(section["street_value_score"], calibration_samples, factor,
-                                                            area_center=area_center)
-                section["street_value_score"] = shown
-                section["classification"] = _score_class(shown)
-                section["map_colour"] = _score_colour(shown)
-            # Local reports that really touch this route (not just a faint edge).
-            has_local_reports = any(
-                float(item.get("weight", 0.0)) >= 0.15
-                for item in (social_context_analysis.get("section_local") or [])
-            )
-            shown_route = score_calibration.calibrate(raw_route_score, calibration_samples, factor,
-                                                      has_local_reports=has_local_reports,
-                                                      area_center=area_center)
-            valuation["raw_route_value_score"] = raw_route_score
-            valuation["route_value_score"] = shown_route
-            valuation["route_classification"] = _score_class(shown_route)
-            valuation["weakest_section_score"] = min(x["street_value_score"] for x in valuation["sections"])
-            valuation["score_scale"] = score_calibration.describe(calibration_samples, area_center)
-            valuation["neighbourhood"] = (
-                {**neighbourhood,
-                 "comparison": area_baseline.compare_to_area(raw_route_score, area_center),
-                 "explanation": "Compared with walks on the streets around this route."}
-                if neighbourhood else None
-            )
+                # Spread scores over 0-100: rank among walks in this city, with
+                # little-data routes kept near the middle (see score_calibration).
+                factor = score_calibration.confidence_factor(data_confidence)
+                raw_route_score = valuation["route_value_score"]
+                raw_scores_to_record.append((route_key, history_raw_score))
+                for section in valuation["sections"]:
+                    section["raw_street_value_score"] = section["street_value_score"]
+                    shown = score_calibration.calibrate_section(section["street_value_score"], calibration_samples, factor,
+                                                                area_center=area_center)
+                    section["street_value_score"] = shown
+                    section["classification"] = _score_class(shown)
+                    section["map_colour"] = _score_colour(shown)
+                # Local reports that really touch this route (not just a faint edge).
+                has_local_reports = any(
+                    float(item.get("weight", 0.0)) >= 0.15
+                    for item in (social_context_analysis.get("section_local") or [])
+                )
+                shown_route = score_calibration.calibrate(raw_route_score, calibration_samples, factor,
+                                                          has_local_reports=has_local_reports,
+                                                          area_center=area_center)
+                valuation["raw_route_value_score"] = raw_route_score
+                valuation["route_value_score"] = shown_route
+                valuation["route_classification"] = _score_class(shown_route)
+                valuation["weakest_section_score"] = min(x["street_value_score"] for x in valuation["sections"])
+                valuation["score_scale"] = score_calibration.describe(calibration_samples, area_center)
+                valuation["neighbourhood"] = (
+                    {**neighbourhood,
+                     "comparison": area_baseline.compare_to_area(raw_route_score, area_center),
+                     "explanation": "Compared with walks on the streets around this route."}
+                    if neighbourhood else None
+                )
 
             # Diagnostics only: never changes the analysis and can never fail
             # the route (see score_diagnostics).
@@ -4241,13 +4439,34 @@ def compare_routes(request: RouteComparisonRequest):
                     calibration_samples=calibration_samples, area_center=area_center,
                     departure=request.departure_datetime, middle_point=middle_point,
                 )
+                # Version-2 history number (plan B.11), recorded while version 1 is
+                # live too so version 2 has a city history when it is switched on.
+                if v2_result is not None:
+                    raw_v2_history = v2_result["raw_history"]
+                else:
+                    raw_v2_history = round(scoring_v2.raw_sections(
+                        lighting_analysis=lighting_analysis,
+                        active_places_analysis=active_places_analysis,
+                        social_context_analysis=None, departure=request.departure_datetime,
+                        duration_seconds=route_duration_seconds, route_geometry=route.geometry,
+                        tier=lighting_tier, expected_activity=None)["raw_before_reports"], 1)
+                score_debug["snapshot"]["raw_v2_history"] = raw_v2_history
+                score_debug["snapshot"]["tier_v2"] = lighting_tier
+                if v2_result is not None:
+                    score_debug["debug"]["v2"] = {
+                        "centre": v2_centre["centre"], "centre_source": v2_centre["source"],
+                        "tier": lighting_tier, "raw_history": raw_v2_history,
+                        "factor": v2_result["confidence"]["factor"],
+                        "rough_guide": v2_result["rough_guide"], "period": v2_result["period"],
+                    }
             except Exception:  # noqa: BLE001
                 score_debug = None
 
             label_inputs.append({
                 "route_id": route.route_id,
                 "route_value_score": valuation["route_value_score"],
-                "estimated_time_minutes": route.estimated_time_minutes
+                "estimated_time_minutes": route.estimated_time_minutes,
+                **(label_details or {}),
             })
 
             route_results.append({
@@ -4257,6 +4476,10 @@ def compare_routes(request: RouteComparisonRequest):
                 "source_errors": source_errors,
                 **valuation,
                 "data_confidence": data_confidence,
+                # Plain facts for after dark, apart from the score (plan B.7).
+                # Information only: never changes a score.
+                "night_facts": _night_facts_safe(lighting_analysis, active_places_analysis, valuation),
+                **({"label_details": label_details} if label_details else {}),
                 "component_summaries": {
                     "lighting_mean_score": lighting_analysis["combined_score_statistics"]["mean_score"],
                     "route_activity_score": active_places_analysis["route_activity_score"],
@@ -4297,7 +4520,7 @@ def compare_routes(request: RouteComparisonRequest):
                 "error": f"{type(error).__name__}: {error}",
             })
             continue
-    label_assignment = assign_route_labels(label_inputs)
+    label_assignment = _label_function()(label_inputs)
     score_calibration.record(calibration_cell, raw_scores_to_record)
     try:
         score_diagnostics.after_request(
@@ -4426,5 +4649,5 @@ def _with_avoid_areas(response: dict, request: "RouteComparisonRequest") -> dict
         return response
     return avoid_areas.apply(
         response, request.routes, [area.model_dump() for area in request.avoid_areas],
-        request.departure_datetime, assign_route_labels, _pick_display_routes,
+        request.departure_datetime, _label_function(), _pick_display_routes,
     )

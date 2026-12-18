@@ -240,12 +240,19 @@ def apply(response: dict, routes: list[Any], areas: list[dict], departure: datet
             continue
         if not hits:
             clean_ids.add(route["route_id"])
-        label_inputs.append({
+        entry = {
             "route_id": route["route_id"],
             # Ranking only; the shown score stays the street score.
             "route_value_score": score - penalty(hits),
             "estimated_time_minutes": route.get("estimated_time_minutes"),
-        })
+        }
+        # Scoring version 2: label details (period, rough guide, weakest stretch).
+        extras = route.get("label_details") or {}
+        if extras:
+            entry.update({k: v for k, v in extras.items() if k != "score_before_confidence"})
+            if isinstance(extras.get("score_before_confidence"), (int, float)):
+                entry["score_before_confidence"] = extras["score_before_confidence"] - penalty(hits)
+        label_inputs.append(entry)
     # When some route goes around every avoided place, only those routes are
     # labelled and shown; the others stay in the response, marked.
     if clean_ids:
